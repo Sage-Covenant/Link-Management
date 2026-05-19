@@ -3,6 +3,7 @@ import { includeTags } from "@/lib/api/links/include-tags";
 import { syncPartnerLinksStats } from "@/lib/api/partners/sync-partner-links-stats";
 import { executeWorkflows } from "@/lib/api/workflows/execute-workflows";
 import { generateRandomName } from "@/lib/names";
+import { constructWebhookPartner } from "@/lib/partners/constuct-webhook-partner";
 import { sendPartnerPostback } from "@/lib/postback/send-partner-postback";
 import { getClickEvent, recordLead } from "@/lib/tinybird";
 import { redis } from "@/lib/upstash";
@@ -55,7 +56,7 @@ export async function createNewCustomer(event: Stripe.Event) {
   const customer = await prisma.customer.create({
     data: {
       id: createId({ prefix: "cus_" }),
-      name: stripeCustomer.name || generateRandomName(),
+      name: stripeCustomer.name || stripeCustomer.email || generateRandomName(),
       email: stripeCustomer.email,
       stripeCustomerId: stripeCustomer.id,
       projectConnectId: stripeAccountId,
@@ -145,34 +146,65 @@ export async function createNewCustomer(event: Stripe.Event) {
 
   // send workspace webhook
   waitUntil(
-    Promise.allSettled([
-      sendWorkspaceWebhook({
-        trigger: "lead.created",
-        workspace,
-        data: transformLeadEventData({
-          ...clickData,
-          eventName,
-          link: linkUpdated,
-          customer,
-          metadata: null,
-        }),
-      }),
+    (async () => {
+      const programEnrollment =
+        link.programId && link.partnerId
+          ? await prisma.programEnrollment
+              .findUnique({
+                where: {
+                  partnerId_programId: {
+                    partnerId: link.partnerId,
+                    programId: link.programId,
+                  },
+                },
+                include: {
+                  partner: true,
+                  links: true,
+                },
+              })
+              .catch((error) => {
+                console.error(
+                  "Failed to load program enrollment for lead webhook partner context",
+                  error,
+                );
+                return null;
+              })
+          : null;
 
-      ...(link.partnerId
-        ? [
-            sendPartnerPostback({
-              partnerId: link.partnerId,
-              event: "lead.created",
-              data: {
-                ...clickData,
-                eventName,
-                link: linkUpdated,
-                customer,
-              },
-            }),
-          ]
-        : []),
-    ]),
+      const webhookPartner = programEnrollment
+        ? constructWebhookPartner(programEnrollment)
+        : undefined;
+
+      await Promise.allSettled([
+        sendWorkspaceWebhook({
+          trigger: "lead.created",
+          workspace,
+          data: transformLeadEventData({
+            ...clickData,
+            eventName,
+            link: linkUpdated,
+            customer,
+            partner: webhookPartner,
+            metadata: null,
+          }),
+        }),
+
+        ...(link.partnerId
+          ? [
+              sendPartnerPostback({
+                partnerId: link.partnerId,
+                event: "lead.created",
+                data: {
+                  ...clickData,
+                  eventName,
+                  link: linkUpdated,
+                  customer,
+                },
+              }),
+            ]
+          : []),
+      ]);
+    })(),
   );
 
   return {
