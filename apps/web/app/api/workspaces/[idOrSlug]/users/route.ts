@@ -4,11 +4,16 @@ import { assertRoleAllowedForPlan } from "@/lib/api/workspaces/assert-role-plan"
 import { withWorkspace } from "@/lib/auth";
 import { generateRandomName } from "@/lib/names";
 import {
+  removeMemberFromStaging,
+  updateMemberRoleInStaging,
+} from "@/lib/sandbox/sync-workspace";
+import {
   getWorkspaceUsersQuerySchema,
   workspaceUserSchema,
 } from "@/lib/zod/schemas/workspaces";
 import { prisma } from "@dub/prisma";
-import { WorkspaceRole } from "@dub/prisma/client";
+import { WorkspaceEnvironment, WorkspaceRole } from "@dub/prisma/client";
+import { waitUntil } from "@vercel/functions";
 import { NextResponse } from "next/server";
 import * as z from "zod/v4";
 
@@ -66,7 +71,7 @@ export const PATCH = withWorkspace(
       plan: workspace.plan,
     });
 
-    const response = await prisma.projectUsers.update({
+    const workspaceUser = await prisma.projectUsers.update({
       where: {
         userId_projectId: {
           projectId: workspace.id,
@@ -80,10 +85,22 @@ export const PATCH = withWorkspace(
         role,
       },
     });
-    return NextResponse.json(response);
+
+    waitUntil(
+      updateMemberRoleInStaging({
+        workspace,
+        user: {
+          id: workspaceUser.userId,
+          role: workspaceUser.role,
+        },
+      }),
+    );
+
+    return NextResponse.json(workspaceUser);
   },
   {
     requiredPermissions: ["workspaces.write"],
+    rejectStagingWorkspace: true,
   },
 );
 
@@ -116,6 +133,7 @@ export const DELETE = withWorkspace(
           role: true,
           user: {
             select: {
+              id: true,
               isMachine: true,
               defaultWorkspace: true,
             },
@@ -138,6 +156,17 @@ export const DELETE = withWorkspace(
       });
     }
 
+    if (
+      workspace.environment === WorkspaceEnvironment.staging &&
+      !projectUser.user.isMachine
+    ) {
+      throw new DubApiError({
+        code: "forbidden",
+        message:
+          "This action is not available in a staging workspace. Use the live workspace instead.",
+      });
+    }
+
     // If there is only one owner and the user is an owner and the user is trying to remove themselves
     if (
       totalOwners === 1 &&
@@ -151,7 +180,7 @@ export const DELETE = withWorkspace(
       });
     }
 
-    const [response] = await Promise.allSettled([
+    await Promise.allSettled([
       // Remove the user from the workspace
       prisma.projectUsers.delete({
         where: {
@@ -182,6 +211,13 @@ export const DELETE = withWorkspace(
         }),
     ]);
 
+    waitUntil(
+      removeMemberFromStaging({
+        workspace,
+        user: projectUser.user,
+      }),
+    );
+
     // delete the user if it's a machine user
     if (projectUser.user.isMachine) {
       await prisma.user.delete({
@@ -191,6 +227,6 @@ export const DELETE = withWorkspace(
       });
     }
 
-    return NextResponse.json(response);
+    return NextResponse.json({});
   },
 );

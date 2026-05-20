@@ -11,6 +11,7 @@ import {
   wouldLosePartnerAccess,
 } from "@/lib/plans/has-partner-access";
 import { wouldLoseAdvancedFeatures } from "@/lib/plans/would-lose-advanced-features";
+import { createStagingWorkspace } from "@/lib/sandbox/create-staging-workspace";
 import {
   getSubscriptionCancellationFields,
   getSubscriptionTrialEndsAt,
@@ -46,6 +47,7 @@ export async function updateWorkspacePlan({
     | "billingCycleEndsAt"
     | "subscriptionCanceledAt"
     | "partnersLimit"
+    | "stagingWorkspaceId"
   > & {
     plan: string;
     restrictedTokens: {
@@ -239,6 +241,17 @@ export async function updateWorkspacePlan({
     ) {
       await reactivateProgram(workspace.defaultProgramId);
       console.log(`Reactivated program for workspace ${workspace.id}.`);
+    }
+
+    if (
+      !workspace.stagingWorkspaceId &&
+      wouldGainPartnerAccess({
+        currentPlan: workspace.plan,
+        newPlan: newPlanName,
+      })
+    ) {
+      await createStagingWorkspace(workspace.id);
+      console.log(`Created staging workspace for workspace ${workspace.id}.`);
     }
 
     const workspaceOwners =
